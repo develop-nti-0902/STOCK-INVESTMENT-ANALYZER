@@ -40,13 +40,20 @@ class EdinetProfitAndLossConverter(EdinetBaseConverter[EdinetProfitAndLossCreate
         return super().to_pydantic(data)
 
     def _normalize_fields(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        # `or` 連鎖は 0 を偽値として None 化してしまうため、`is not None` で優先順位を決める。
+        operating_income = self.to_decimal(data.get("operating_profit"))
+        if operating_income is None:
+            operating_income = self.to_decimal(data.get("operating_income"))
+        net_sales = self.to_decimal(data.get("net_sales"))
+        if net_sales is None:
+            net_sales = self.to_decimal(data.get("sales"))
         return {
-            "report_type": "annual",
-            "operating_income": self.to_decimal(data.get("operating_profit"))
-            or self.to_decimal(data.get("operating_income")),
-            "net_sales": self.to_decimal(data.get("net_sales"))
-            or self.to_decimal(data.get("sales")),
+            # "annual" 固定せず、呼び出し側が付けた report_type を引き継ぐ（未指定時は annual）
+            "report_type": data.get("report_type") or "annual",
+            "operating_income": operating_income,
+            "net_sales": net_sales,
             "eps": self.to_decimal(data.get("eps")),
+            "net_income": self.to_decimal(data.get("net_income")),
             "candidate_contexts": data.get("candidate_contexts"),
             "candidate_keys": data.get("candidate_keys"),
             "is_consolidated": data.get("is_consolidated"),
@@ -76,6 +83,7 @@ class EdinetProfitAndLossConverter(EdinetBaseConverter[EdinetProfitAndLossCreate
             "net_sales": getattr(model, "net_sales", None),
             "operating_income": model.operating_income,
             "eps": model.eps,
+            "net_income": getattr(model, "net_income", None),
             "candidate_contexts": model.candidate_contexts,
             "candidate_keys": model.candidate_keys,
             "is_consolidated": model.is_consolidated,

@@ -29,27 +29,45 @@ class EdinetBalanceSheetParser(BaseParser, XMLParserMixin):
     # 年度キーを balance_sheet に合わせる
     YEARS = ["current"]
 
+    # XBRL インスタンス名前空間（context の期間判定に使用）
+    _XBRLI_NS = "http://www.xbrl.org/2003/instance"
+
     # コンテキスト候補パターン（balance_sheet は Instant ベース）
+    # 年次（CurrentYearInstant）＋四半期末（CurrentQuarterInstant）。
+    # 半期報告書の BS も半期末の Instant として入るため同一候補で拾える。
     CONTEXT_PATTERNS = {
         "current": [
             "CurrentYearInstant",
             "CurrentYearInstant_ConsolidatedMember",
             "CurrentYearInstant_NonConsolidatedMember",
+            "CurrentQuarterInstant",
+            "CurrentQuarterInstant_ConsolidatedMember",
+            "CurrentQuarterInstant_NonConsolidatedMember",
         ],
     }
 
     # XBRLタグの候補マッピング
+    #
+    # 優先順位（決定的）: 各指標のリストは上から順に試し、最初に値が取れた候補を採用する。
+    # 日本基準（jppfs_cor）→ IFRS（jpigp_cor）→ 概要表（jpcrp_cor）の順。
+    # 要素名は EDINET タクソノミ 2026-12-01 の
+    # jppfs_cor_2026-12-01.xsd / jpigp_cor_2026-12-01.xsd / jpcrp_cor_2026-12-01.xsd で実在を確認済み。
     XBRL_TAGS = {
         "total_assets": [
-            "jppfs_cor:TotalAssets",
+            "jppfs_cor:Assets",
+            "jpigp_cor:AssetsIFRS",
             "jpcrp_cor:TotalAssetsSummaryOfBusinessResults",
         ],
         "net_assets": [
             "jppfs_cor:NetAssets",
+            "jpigp_cor:EquityIFRS",
             "jpcrp_cor:NetAssetsSummaryOfBusinessResults",
         ],
         "shareholders_equity": [
             "jppfs_cor:ShareholdersEquity",
+            # IFRS には「株主資本」に対応する単一要素が無いため、
+            # 親会社の所有者に帰属する持分を入れる
+            "jpigp_cor:EquityAttributableToOwnersOfParentIFRS",
             "jpcrp_cor:ShareholdersEquitySummaryOfBusinessResults",
         ],
         "bps": [
@@ -59,6 +77,13 @@ class EdinetBalanceSheetParser(BaseParser, XMLParserMixin):
         "equity_ratio": [
             "jppfs_cor:EquityToAssetRatio",
             "jpcrp_cor:EquityToAssetRatioSummaryOfBusinessResults",
+        ],
+        # 発行済株式数（期末）（PR13）。概要表要素を優先し、無い場合は
+        # 財務諸表の TotalNumberOfIssuedShares にフォールバックする。
+        # 「発行日現在」の株式数は対象外（混同回避のため含めない）。
+        "shares_outstanding": [
+            "jpcrp_cor:TotalNumberOfIssuedSharesSummaryOfBusinessResults",
+            "jppfs_cor:TotalNumberOfIssuedShares",
         ],
     }
 
@@ -73,7 +98,7 @@ class EdinetBalanceSheetParser(BaseParser, XMLParserMixin):
         result: Dict[str, Any] = {}
         # 現行年度分のデータを取得
         for year_key in self.YEARS:
-            year_contexts = self._get_contexts_for_year(year_key, all_contexts)
+            year_contexts = self._get_contexts_for_year(year_key, all_contexts, root)
             if year_contexts:
                 result[year_key] = self.parse_single_year(
                     parsed_xbrl, root, year_contexts, year_key
@@ -98,17 +123,10 @@ class EdinetBalanceSheetParser(BaseParser, XMLParserMixin):
             return True
         return False
 
-    def _get_all_available_contexts(self, root: etree._Element) -> List[str]:
-        """XBRL ルート要素から利用可能な contextRef をすべて抽出して返す."""
-        context_refs = set()
-        for elem in root.xpath(".//*[@contextRef]"):
-            ref = elem.get("contextRef")
-            if ref:
-                context_refs.add(ref)
-        return list(context_refs)
-
-    def _get_contexts_for_year(self, year_key: str, all_contexts: List[str]) -> List[str]:
-        """特定年度で利用・マッチするコンテキスト群を返す."""
+    def _get_contexts_for_year(
+        self, year_key: str, all_contexts: List[str], root: etree._Element
+    ) -> List[str]:
+        """特定年度で利用・マッチするコンテキスト群を連結優先・member除外で返す."""
         patterns = self.CONTEXT_PATTERNS.get(year_key, [])
         matched_contexts = []
 
@@ -117,7 +135,7 @@ class EdinetBalanceSheetParser(BaseParser, XMLParserMixin):
                 if pattern in context:
                     # Collect all contexts that contain the pattern
                     matched_contexts.append(context)
-        return matched_contexts
+        return self.select_contexts(matched_contexts, all_contexts, root)
 
     def parse_single_year(
         self,
@@ -132,6 +150,7 @@ class EdinetBalanceSheetParser(BaseParser, XMLParserMixin):
         shareholders_equity = self.extract_shareholders_equity(parsed_xbrl, root, contexts)
         bps = self.extract_bps(parsed_xbrl, root, contexts)
         equity_ratio = self.extract_equity_ratio(parsed_xbrl, root, contexts)
+        shares_outstanding = self.extract_shares_outstanding(parsed_xbrl, root, contexts)
         consolidation = self.determine_consolidation(root, contexts)
         period_end = self.get_period_end_date(root, contexts)
 
@@ -159,9 +178,14 @@ class EdinetBalanceSheetParser(BaseParser, XMLParserMixin):
             "shareholders_equity": shareholders_equity,
             "bps": bps,
             "equity_ratio": equity_ratio,
+            "shares_outstanding": (
+                int(shares_outstanding) if shares_outstanding is not None else None
+            ),
             "period_end": period_end,
             "period_end_date": period_end_date,
-            "consolidation": consolidation,
+            "is_consolidated": consolidation,
+            # 実際に優先使用したコンテキスト（連結厳密化の結果を判別できるようにする）
+            "candidate_contexts": contexts[0] if contexts else None,
         }
 
     def extract_total_assets(
@@ -193,6 +217,68 @@ class EdinetBalanceSheetParser(BaseParser, XMLParserMixin):
     ) -> Optional[float]:
         """BPS（1株当たり純資産）を抽出して返す。見つからなければ None を返す."""
         return self.extract_numeric_from_xbrl(parsed_xbrl, self.XBRL_TAGS.get("bps", []), contexts)
+
+    def extract_shares_outstanding(
+        self, parsed_xbrl: Any, root: etree._Element, contexts: List[str]
+    ) -> Optional[float]:
+        """発行済株式数（期末）（Shares Outstanding）を抽出して返す。見つからなければ None を返す.
+
+        実書類では jppfs_cor:TotalNumberOfIssuedShares が単体（NonConsolidatedMember）の
+        Instant コンテキストにしか存在しないことがある。共通のコンテキスト選択は連結を
+        優先するため単体コンテキストが候補から落ち、株式数だけが未入力になる。
+        そのため株式数の抽出に限り、選択コンテキストで取得できない場合は
+        NonConsolidatedMember の Instant コンテキストへフォールバックする。
+        他項目の抽出挙動は変えない。
+
+        フォールバック先は当期のコンテキストに限定する。過去期間
+        （Prior1YearInstant 〜 Prior4YearInstant 等）の単体 Instant には
+        4期前などの株式数が入っていることがあり、期間を区別しないと
+        当期ではなく過去の値を返してしまう。
+        """
+        value = self.extract_numeric_from_xbrl(
+            parsed_xbrl, self.XBRL_TAGS.get("shares_outstanding", []), contexts
+        )
+        if value is not None:
+            return value
+
+        standalone_contexts = [
+            ctx
+            for ctx in self._get_all_available_contexts(root)
+            if ctx not in contexts
+            and self._context_is_standalone(ctx, root)
+            and self._context_is_instant(root, ctx)
+            and self._context_is_current_period(ctx)
+        ]
+        if not standalone_contexts:
+            return None
+        return self.extract_numeric_from_xbrl(
+            parsed_xbrl, self.XBRL_TAGS.get("shares_outstanding", []), standalone_contexts
+        )
+
+    def _context_is_instant(self, root: etree._Element, context_id: str) -> bool:
+        """コンテキストが Instant（時点）期間を持つか判定する."""
+        for node in root.iter(f"{{{self._XBRLI_NS}}}context"):
+            if node.get("id") != context_id:
+                continue
+            for elem in node.iter():
+                if isinstance(elem.tag, str) and elem.tag == f"{{{self._XBRLI_NS}}}instant":
+                    return True
+            return False
+        return False
+
+    # 過去期間を示すコンテキストのマーカー（Prior1Year 〜 Prior4Year 等）。
+    # 当期（CurrentYear / CurrentQuarter）はこれらに一致しない。
+    _PRIOR_PERIOD_MARKERS = ("Prior", "Previous", "Last")
+
+    def _context_is_current_period(self, context_id: str) -> bool:
+        """コンテキストが当期（CurrentYear/CurrentQuarter 系）か判定する.
+
+        過去期間（Prior1Year〜Prior4Year 等）や判定不能なコンテキストは False。
+        発行済株式数のフォールバックで、4期前などの株式数を拾わないための限定。
+        """
+        if any(marker in context_id for marker in self._PRIOR_PERIOD_MARKERS):
+            return False
+        return "Current" in context_id
 
     def extract_equity_ratio(
         self, parsed_xbrl: Any, root: etree._Element, contexts: List[str]

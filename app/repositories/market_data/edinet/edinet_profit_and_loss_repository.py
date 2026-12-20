@@ -6,7 +6,7 @@ import logging
 from datetime import date
 from typing import Any, List, Optional
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, case, delete, false, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +18,11 @@ from app.repositories.core.base import BaseRepository
 logger = logging.getLogger(__name__)
 
 _UPSERT_CHUNK_SIZE = 2500
+
+# EdinetDocument.report_type の年次値（既定値と同じ）。
+# service 層の doc_types.REPORT_TYPE_ANNUAL に相当するが、層の依存方向を守るため
+# repository から service へは import しない。
+_REPORT_TYPE_ANNUAL = "annual"
 
 
 class EdinetProfitAndLossRepository(BaseRepository[EdinetProfitAndLoss]):
@@ -42,13 +47,37 @@ class EdinetProfitAndLossRepository(BaseRepository[EdinetProfitAndLoss]):
     async def find_by_period(
         self, sec_code: str, period_end_date: date
     ) -> Optional[EdinetProfitAndLoss]:
-        """指定証券コードと期日で損益レコードを検索して返します。"""
+        """指定証券コードと期日で損益レコードを検索し、決定的に1件返します。
+
+        同一銘柄×同一期間には年次と半期など複数の PL 行が存在し得る
+        （実例: シーラホールディングス 8887 ほか、DB 全体で51組）。
+        scalar_one_or_none() のままだと MultipleResultsFound になり
+        銘柄単位でスキップされるため、年次（annual）・連結を優先し、
+        同順位は提出日の新しい順・ID 昇順で1件に絞ります。
+
+        Args:
+            sec_code: 証券コード
+            period_end_date: 決算期末日
+
+        Returns:
+            優先順位で選んだ損益レコード（存在しなければ None）
+        """
         stmt = (
             select(self.model)
             .join(EdinetDocument, self.model.edinet_document_id == EdinetDocument.id)
             .where(
                 EdinetDocument.sec_code == sec_code, self.model.period_end_date == period_end_date
             )
+            .order_by(
+                case(
+                    (EdinetDocument.report_type == _REPORT_TYPE_ANNUAL, 0),
+                    else_=1,
+                ),
+                case((self.model.is_consolidated.is_(True), 0), else_=1),
+                EdinetDocument.submission_date.desc(),
+                self.model.id.asc(),
+            )
+            .limit(1)
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
@@ -94,7 +123,7 @@ class EdinetProfitAndLossRepository(BaseRepository[EdinetProfitAndLoss]):
     async def upsert(self, data: dict) -> EdinetProfitAndLoss:
         """与えられた辞書でレコードを upsert し、保存後のモデルを返します.
 
-        内部で RETURNING 句を使用し、INSERT/UPDATE と結果取得を1クエリで実行します。
+        INSERT/UPDATE 後に再取得します（SQLite 3.34 互換のため RETURNING 句を使いません）。
         """
         if not data:
             raise ValueError("data is required for upsert")
@@ -111,18 +140,23 @@ class EdinetProfitAndLossRepository(BaseRepository[EdinetProfitAndLoss]):
         stmt = insert_stmt.on_conflict_do_update(
             index_elements=["edinet_document_id", "period_end_date"],
             set_=update_dict,
-        ).returning(table)
+        )
 
         try:
-            result = await self.session.execute(stmt)
-            row = result.first()
-
+            await self.session.execute(stmt)
+            await self.session.flush()
+            # core INSERT/UPDATE は identity map を迂回するため、再取得前に失効させる
+            self.session.expire_all()
+            result = await self.session.execute(
+                select(self.model).where(
+                    self.model.edinet_document_id == data["edinet_document_id"],
+                    self.model.period_end_date == data["period_end_date"],
+                )
+            )
+            row = result.scalar_one_or_none()
             if row is None:
                 raise RuntimeError("upsert succeeded but result not found")
-
-            await self.session.flush()
-            # Row オブジェクトを ORM モデルに変換
-            return self.model(**dict(row._mapping))
+            return row
         except SQLAlchemyError:
             logger.exception("upsert failed for edinet_profit_and_loss")
             raise
@@ -130,7 +164,7 @@ class EdinetProfitAndLossRepository(BaseRepository[EdinetProfitAndLoss]):
     async def save_batch(self, data_list: list[dict]) -> list[EdinetProfitAndLoss]:
         """複数レコードを一括 upsert し、保存後のモデルリストを返します.
 
-        内部で RETURNING 句を使用し、複数 INSERT/UPDATE を1クエリで実行します。
+        複数 INSERT/UPDATE 後に再取得します（SQLite 3.34 互換のため RETURNING 句を使いません）。
 
         Args:
             data_list: upsert するデータのリスト (空リストも許容)
@@ -164,17 +198,31 @@ class EdinetProfitAndLossRepository(BaseRepository[EdinetProfitAndLoss]):
             stmt = insert_stmt.on_conflict_do_update(
                 index_elements=["edinet_document_id", "period_end_date"],
                 set_=update_dict,
-            ).returning(table)
+            )
 
             try:
-                result = await self.session.execute(stmt)
-                rows = result.fetchall()
-                all_results.extend([self.model(**dict(row._mapping)) for row in rows])
+                await self.session.execute(stmt)
+                await self.session.flush()
+                self.session.expire_all()
+                conds = []
+                for row in chunk:
+                    conds.append(
+                        and_(
+                            self.model.edinet_document_id == row.get("edinet_document_id"),
+                            self.model.period_end_date == row.get("period_end_date"),
+                        )
+                    )
+                select_stmt = (
+                    select(self.model).where(or_(*conds))
+                    if conds
+                    else select(self.model).where(false())
+                )
+                rows = (await self.session.execute(select_stmt)).scalars().all()
+                all_results.extend(rows)
             except SQLAlchemyError:
                 logger.exception("save_batch_upsert failed for edinet_profit_and_loss")
                 raise
 
-        await self.session.flush()
         return all_results
 
     async def get_latest_by_sec_codes(self, sec_codes: List[str]) -> List[EdinetProfitAndLoss]:
