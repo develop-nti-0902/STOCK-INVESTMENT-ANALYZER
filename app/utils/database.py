@@ -11,9 +11,10 @@ FastAPI の ``Depends`` パターンで使用することを想定していま�
             サービス層または API 層で管理してください。
 """
 
-from collections.abc import AsyncGenerator
+import asyncio
+from collections.abc import AsyncGenerator, Awaitable
 from functools import lru_cache
-from typing import Any
+from typing import Any, Callable, TypeVar
 from urllib.parse import urlparse
 
 from sqlalchemy.ext.asyncio import (
@@ -27,6 +28,44 @@ from app.utils.config import get_settings
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+def _normalize_sqlite_url(url: str) -> str:
+    """SQLite の絶対パス URL を 4 スラッシュ形式に正規化する.
+
+    SQLAlchemy の SQLite URL は ``sqlite+aiosqlite:///`` の後にパスが続きます。
+    パスが絶対パス（``/...`` で始まる）の場合、3 スラッシュのままだと
+    ``//...`` がネットワークパス（ホスト名）として解釈され、相対パス扱いで
+    ``unable to open database file`` になります。先頭が ``/`` のときは
+    スラッシュを 1 本足して ``sqlite+aiosqlite:////...`` にします。
+
+    ``./`` 付き・``~/`` 付き・ディレクトリを含まない単なるファイル名などの相対パス、
+    既に 4 スラッシュの URL、Windows ドライブパス（``F:/...``）は変更しません。
+
+    Args:
+        url: ``sqlite``/``sqlite+<driver>`` スキームの接続 URL
+
+    Returns:
+        str: 正規化後の URL（SQLite 以外はそのまま）
+    """
+    scheme, sep, rest = url.partition("://")
+    if not sep or not scheme.startswith("sqlite"):
+        return url
+    # rest は「区切りの 1 本 + パス」。
+    if not rest.startswith("/"):
+        return url
+    path = rest[1:]
+    # 既に 4 スラッシュ（先頭が "/"）・明示的な相対パス（"./"・"~/"）・
+    # Windows ドライブパス（"F:/..."）は変更しない。
+    if path.startswith(("/", ".", "~")):
+        return url
+    if len(path) >= 2 and path[1] == ":":
+        return url
+    # ディレクトリを含むパス（"tmp/app.db"）は絶対パス指定とみなして 4 スラッシュに。
+    # 単なるファイル名（"relative.db"）は相対パス指定としてそのまま残す。
+    if "/" not in path:
+        return url
+    return f"{scheme}:///{rest}"
 
 
 def get_database_url() -> str:
@@ -61,7 +100,7 @@ def get_database_url() -> str:
             if not full_url.startswith("sqlite+"):
                 # 最初の 'sqlite://' を 'sqlite+aiosqlite://' に置換します
                 full_url = full_url.replace("sqlite://", "sqlite+aiosqlite://", 1)
-        return full_url
+        return _normalize_sqlite_url(full_url)
 
     # `DATABASE_URL` を必須とします。SQLite の場合は `sqlite:///...` 形式を指定してください。
     if not full_url:
@@ -93,9 +132,22 @@ def create_engine() -> AsyncEngine:
     settings = get_settings()
     database_url = get_database_url()
 
+    # SQL echo は明示設定 (DB_ECHO_SQL) があればそれに従い、なければ
+    # DEBUG かつ非本番 (ENV != production) のときだけ有効にする。
+    # 本番で DEBUG=True のまま全SQLを出す既定を安全側に寄せる。
+    _echo_setting = getattr(settings, "DB_ECHO_SQL", None)
+    # bool 型のみを明示設定として扱う（MagicMock 等の非boolは未設定扱い）
+    if isinstance(_echo_setting, bool):
+        echo_sql = _echo_setting
+    else:
+        _env = str(getattr(settings, "ENV", "") or "").lower()
+        _env = _env if isinstance(_env, str) else ""
+        _debug = getattr(settings, "DEBUG", False)
+        echo_sql = bool(_debug) and _env != "production"
+
     # DB ドライバに応じて engine の kwargs を調整します（SQLite は pool_size/max_overflow を使用しない）
     engine_kwargs: dict = {
-        "echo": settings.DEBUG,
+        "echo": echo_sql,
         "pool_pre_ping": True,
         "pool_recycle": 3600,
     }
@@ -224,6 +276,48 @@ async def close_db() -> None:
         get_engine.cache_clear()
     except AttributeError:
         pass
+
+
+T = TypeVar("T")
+
+
+def run_batch(coro_factory: Callable[[], Awaitable[T]]) -> T:
+    """ワンショットバッチを実行し、完了後にエンジンを破棄して確実に終了させる.
+
+    ``get_engine()`` のエンジンは ``lru_cache`` のシングルトンであり、
+    破棄しないままプロセスを終わらせようとすると、aiosqlite のワーカースレッドが
+    非デーモンで残り、``asyncio.run()`` の後もプロセスが終了しなくなります
+    （実測: 処理完了後約7分終了せず SIGTERM で停止した事例あり）。
+
+    本ヘルパーはコルーチンを実行し、正常終了・例外のいずれでも
+    ``close_db()`` でエンジンと接続プールを破棄してから呼び出し元へ戻ります。
+    例外は破棄処理の成否にかかわらずそのまま再送出されます。
+
+    Args:
+        coro_factory: 実行対象のコルーチンを作るファクトリ（``lambda: _run(args)`` 形式）.
+            コルーチンオブジェクトそのものは受け取りません（未実行のまま破棄されると
+            警告になるためです）.
+
+    Returns:
+        コルーチンの戻り値（バッチの終了コードなど）.
+
+    Raises:
+        Exception: コルーチン内の例外をそのまま再送出します.
+    """
+    result: dict[str, Any] = {}
+
+    async def _runner() -> None:
+        try:
+            result["value"] = await coro_factory()
+        finally:
+            try:
+                await close_db()
+            except Exception:  # noqa: BLE001  破棄失敗で本来の成否を隠さない
+                logger.exception("Failed to dispose DB engine cleanly on batch exit")
+
+    asyncio.run(_runner())
+    # コルーチンが例外を送出した場合、ここには到達せず例外がそのまま伝播します。
+    return result["value"]
 
 
 async def flush_return(session: AsyncSession, return_value: Any) -> Any:

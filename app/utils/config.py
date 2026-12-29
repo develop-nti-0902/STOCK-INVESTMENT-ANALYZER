@@ -26,6 +26,7 @@ class BatchProcessingSettings(BaseSettings):
         operation_timeout (int): 全体操作のタイムアウト（秒）.
         rate_limit_calls (int): 指定期間内の API 呼び出し上限.
         rate_limit_period (int): レート制限の時間窓（秒）.
+        max_consecutive_failures (int): EDINETバッチの連続失敗による早期中止閾値.
     """
 
     # バッチサイズ
@@ -73,6 +74,23 @@ class BatchProcessingSettings(BaseSettings):
         description="Rate limit time window in seconds",
     )
 
+    # EDINETバッチ早期中止: 連続失敗がこの件数に達したら残ドキュメントを処理せず中止する
+    max_consecutive_failures: int = Field(
+        default=5,
+        ge=1,
+        le=1000,
+        description="Abort EDINET batch after this many consecutive document failures",
+    )
+
+    # EDINET取得の並列数: ダウンロード・解析を同時に行う件数（既定1=逐次で安全側、
+    # 全期間再取得時は再取得ランナーで10等を指定）。書き込みは並列数によらず直列化される。
+    edinet_max_workers: int = Field(
+        default=1,
+        ge=1,
+        le=50,
+        description="Max concurrent EDINET download/parse workers (default 1 = sequential)",
+    )
+
     model_config = SettingsConfigDict(
         env_prefix="BATCH_",
         env_file=".env",
@@ -98,6 +116,13 @@ class Settings(BaseSettings):
     APP_NAME: str = Field(..., description="Application name")
     APP_VERSION: str = Field(..., description="Application version")
     DEBUG: bool = Field(False, description="Debug flag")
+
+    # SQLAlchemy の echo（全SQLログ出力）の明示設定。
+    # None（未設定）なら DEBUG かつ非本番環境でのみ echo する既定に寄せる。
+    DB_ECHO_SQL: Optional[bool] = Field(
+        default=None,
+        description="Echo SQL. None=derive from DEBUG/ENV (off in production).",
+    )
     ENV: str = Field(
         "development",
         description="Environment identifier: development/production/test",
@@ -190,6 +215,57 @@ class Settings(BaseSettings):
     # - サービスによっては Subscription-Key が必要になるため環境変数で管理します
     EDINET_SUBSCRIPTION_KEY: Optional[str] = Field(
         None, description="Subscription key for EDINET API (if required)"
+    )
+    EDINET_API_BASE_URL: Optional[str] = Field(
+        None, description="Base URL for EDINET API (defaults to the current host)"
+    )
+
+    # TDnet 開示イベント設定（やのしん TDnet WEB-API）
+    # - 生 JSON 保存先（取得不能時の再投入用。やのしん停止リスク対策）
+    TDNET_RAW_JSON_DIR: Optional[str] = Field(
+        None, description="Directory to save raw TDnet JSON responses"
+    )
+    # API コール間隔の最小値（秒）。設計どおり最低 0.5 秒。
+    TDNET_MIN_INTERVAL_SECONDS: float = Field(
+        0.5, description="Minimum interval between TDnet API calls in seconds"
+    )
+    # 1実行あたりの API コール数上限（日次上限）
+    TDNET_DAILY_API_LIMIT: int = Field(5000, description="Max TDnet API calls per run")
+
+    # 決算短信サマリー XBRL 設定（JPX 恒久アーカイブ）
+    # - 生 XBRL ZIP 保存先（容量が許す範囲。未設定の場合は保存しない）
+    EARNINGS_XBRL_RAW_DIR: Optional[str] = Field(
+        None, description="Directory to save raw earnings XBRL ZIP archives"
+    )
+    # JPX アーカイブ取得間隔の最小値（秒）。設計どおり最低 0.5 秒。
+    EARNINGS_MIN_INTERVAL_SECONDS: float = Field(
+        0.5, description="Minimum interval between JPX archive fetches in seconds"
+    )
+
+    # 業績予想修正 XBRL 設定（TDnet url_xbrl 直接取得。JPXアーカイブには存在しない）
+    # 取得間隔の最小値（秒）。設計どおり最低 0.5 秒。
+    FORECAST_REVISION_MIN_INTERVAL_SECONDS: float = Field(
+        0.5, description="Minimum interval between forecast revision XBRL fetches in seconds"
+    )
+
+    # 自己株式開示 PDF 設定（XBRLなし。document_url の PDF を取得します）
+    BUYBACK_MIN_INTERVAL_SECONDS: float = Field(
+        0.5, description="Minimum interval between buyback PDF fetches in seconds"
+    )
+
+    # 銘柄別信用取引残高（JPX PDF）設定
+    # 生 PDF の保存先
+    MARGIN_BALANCE_RAW_DIR: str = Field(
+        default="data/margin_balance_raw",
+        description="Directory to store raw JPX margin balance PDFs",
+    )
+    # JPX への取得間隔の最小値（秒）。負荷を抑えるため最低 1 秒。
+    MARGIN_MIN_INTERVAL_SECONDS: float = Field(
+        1.0, description="Minimum interval between JPX margin balance fetches in seconds"
+    )
+    # 公表済みの日付を何営業日分まで再確認するか（遅延公表・差し替え対策）
+    MARGIN_PENDING_DAYS: int = Field(
+        5, description="Number of business days to re-check published margin balance PDFs"
     )
 
     # バッチ処理設定

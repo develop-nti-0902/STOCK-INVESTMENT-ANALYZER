@@ -8,7 +8,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Path, Query
 from fastapi import status as http_status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies.services import get_stock_price_service
@@ -81,8 +81,8 @@ class FetchRequest(BaseModel):
     symbols: List[str]
     timeframe: str = Field(
         ...,
-        description="Timeframe (1m, 5m, 15m, 30m, 1h, 1d, 1wk, 1mo)",
-        pattern="^(1m|5m|15m|30m|1h|1d|1wk|1mo)$",
+        description="Timeframe (1h, 1d)",
+        pattern="^(1h|1d)$",
     )
     period: Optional[str] = None
 
@@ -106,16 +106,37 @@ class FetchResponse(BaseModel):
 
 
 class BatchRequest(BaseModel):
-    """JPX全銘柄一括取得リクエスト."""
+    """JPX全銘柄一括取得リクエスト.
+
+    period は通常実行用、start/end は遡及取得（バックフィル）用。
+    period と start/end は同時指定できない。
+    """
 
     timeframe: str = Field(
         ...,
-        description="Timeframe (1m, 5m, 15m, 30m, 1h, 1d, 1wk, 1mo)",
-        pattern="^(1m|5m|15m|30m|1h|1d|1wk|1mo)$",
+        description="Timeframe (1h, 1d)",
+        pattern="^(1h|1d)$",
     )
     market: Optional[str] = None
     batch_size: int = 100
     period: Optional[str] = None
+    start: Optional[datetime] = Field(
+        None,
+        description="Backfill start datetime (ISO format: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS)",
+    )
+    end: Optional[datetime] = Field(
+        None,
+        description="Backfill end datetime (inclusive; omitted means now)",
+    )
+
+    @model_validator(mode="after")
+    def _check_period_and_range(self) -> "BatchRequest":
+        """period と start/end の同時指定、start > end を拒否する."""
+        if self.period and (self.start or self.end):
+            raise ValueError("period cannot be combined with start/end")
+        if self.start and self.end and self.start > self.end:
+            raise ValueError("start must not be after end")
+        return self
 
 
 class BatchResponse(BaseModel):
@@ -137,8 +158,8 @@ async def get_stock_price_data(
     symbol: str = Path(..., description="Stock symbol (e.g., 7203)"),
     timeframe: str = Path(
         ...,
-        description="Timeframe (1m, 5m, 15m, 30m, 1h, 1d, 1wk, 1mo)",
-        pattern="^(1m|5m|15m|30m|1h|1d|1wk|1mo)$",
+        description="Timeframe (1h, 1d)",
+        pattern="^(1h|1d)$",
     ),
     start: Optional[str] = Query(
         None,
@@ -166,14 +187,8 @@ async def get_stock_price_data(
 
         **関連テーブル:**
         - 読取:
-            - `stocks_1m`
-            - `stocks_5m`
-            - `stocks_15m`
-            - `stocks_30m`
             - `stocks_1h`
-            - `stocks_1d`
-            - `stocks_1wk`
-            - `stocks_1mo` (時間軸に応じたテーブル)
+            - `stocks_1d` (時間軸に応じたテーブル)
 
     Args:
         symbol (str): 銘柄コード
@@ -255,14 +270,8 @@ async def fetch_and_save_stock_price(
 
         **関連テーブル:**
         - 書込:
-            - `stocks_1m`
-            - `stocks_5m`
-            - `stocks_15m`
-            - `stocks_30m`
             - `stocks_1h`
-            - `stocks_1d`
-            - `stocks_1wk`
-            - `stocks_1mo` (時間軸に応じたテーブル)
+            - `stocks_1d` (時間軸に応じたテーブル)
     """
     try:
         results = await service.fetch_and_save(
@@ -305,18 +314,17 @@ async def execute_jpx_batch(
         - 読取:
             - `stock_master`
         - 書込:
-            - `stocks_1m`
-            - `stocks_5m`
-            - `stocks_15m`
-            - `stocks_30m`
             - `stocks_1h`
-            - `stocks_1d`
-            - `stocks_1wk`
-            - `stocks_1mo` (時間軸に応じたテーブル)
+            - `stocks_1d` (時間軸に応じたテーブル)
     """
     try:
         summary = await service.fetch_and_save_for_all_jpx(
-            timeframe=req.timeframe, market=req.market, batch_size=req.batch_size, period=req.period
+            timeframe=req.timeframe,
+            market=req.market,
+            batch_size=req.batch_size,
+            period=req.period,
+            start=req.start,
+            end=req.end,
         )
 
         # 明示的に型を合わせて返す
@@ -339,8 +347,8 @@ async def execute_jpx_batch(
 async def delete_all_stock_price_data(
     timeframe: str = Path(
         ...,
-        description="Timeframe (1m, 5m, 15m, 30m, 1h, 1d, 1wk, 1mo)",
-        pattern="^(1m|5m|15m|30m|1h|1d|1wk|1mo)$",
+        description="Timeframe (1h, 1d)",
+        pattern="^(1h|1d)$",
     ),
     service: StockPriceService = Depends(get_stock_price_service),
     db: AsyncSession = Depends(get_db),
@@ -351,14 +359,8 @@ async def delete_all_stock_price_data(
 
         **関連テーブル:**
         - 削除:
-            - `stocks_1m`
-            - `stocks_5m`
-            - `stocks_15m`
-            - `stocks_30m`
             - `stocks_1h`
-            - `stocks_1d`
-            - `stocks_1wk`
-            - `stocks_1mo` (時間軸に応じたテーブル)
+            - `stocks_1d` (時間軸に応じたテーブル)
 
     Args:
         timeframe (str): 時間軸

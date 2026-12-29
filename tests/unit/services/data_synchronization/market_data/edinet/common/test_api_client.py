@@ -1,14 +1,10 @@
 """Edinet API クライアントのユニットテスト（モックを使った非同期テスト）."""
 
-import os
 from datetime import date
 
 import pytest
 
 from app.services.data_synchronization.market_data.edinet.common.api_client import EdinetAPIClient
-
-# テスト実行時に Settings が EDINET_SUBSCRIPTION_KEY を要求するため、ダミー値を設定
-os.environ.setdefault("EDINET_SUBSCRIPTION_KEY", "dummy_key")
 
 
 class _MockResponse:
@@ -51,8 +47,9 @@ class _MockSession:
 
 
 @pytest.mark.asyncio
-async def test_search_documents_returns_list():
+async def test_search_documents_returns_list(monkeypatch):
     """search_documents が結果のリストを返すことを確認する."""
+    monkeypatch.setenv("EDINET_SUBSCRIPTION_KEY", "dummy_key")
     data = {"results": [{"docID": "A1"}, {"docID": "A2"}]}
     resp = _MockResponse(json_data=data, status=200)
     session = _MockSession(resp)
@@ -63,8 +60,13 @@ async def test_search_documents_returns_list():
 
 
 @pytest.mark.asyncio
-async def test_download_document_returns_bytes():
-    """download_document がバイト列を返すことを確認する."""
+async def test_download_document_returns_bytes(monkeypatch):
+    """download_document がバイト列を返すことを確認する.
+
+    CI では EDINET_SUBSCRIPTION_KEY が空文字で定義されている場合があるため、
+    monkeypatch.setenv でダミー値を注入する（実キーには依存しない）。
+    """
+    monkeypatch.setenv("EDINET_SUBSCRIPTION_KEY", "dummy_key")
     content = b"PDFDATA"
     resp = _MockResponse(bytes_data=content, status=200)
     session = _MockSession(resp)
@@ -74,7 +76,8 @@ async def test_download_document_returns_bytes():
 
 
 @pytest.mark.asyncio
-async def test_retry_on_failure_then_success():
+async def test_retry_on_failure_then_success(monkeypatch):
+    monkeypatch.setenv("EDINET_SUBSCRIPTION_KEY", "dummy_key")
     """最初の失敗の後に再試行が成功する振る舞いを確認する."""
     # first response fails, second succeeds
     resp_fail = _MockResponse(status=500)

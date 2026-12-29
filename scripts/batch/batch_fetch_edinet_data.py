@@ -78,6 +78,7 @@ def _run(
     end_date: date,
     progress_interval: int = 10,
     max_documents: int | None = None,
+    max_workers: int | None = None,
 ) -> Dict[str, Any]:
     """EDINET バッチ API を呼び出し、結果を返します。
 
@@ -112,6 +113,9 @@ def _run(
     if max_documents is not None:
         params["max_documents"] = max_documents
 
+    if max_workers is not None:
+        params["max_workers"] = max_workers
+
     try:
         response = client.post("/api/v1/edinet/process-date-range", params=params)
         response.raise_for_status()
@@ -131,6 +135,15 @@ def _run(
     except Exception as e:
         logger.error("EDINET API failed: %s", e, exc_info=True)
         raise
+
+
+def exit_code_for_result(result: Dict[str, Any]) -> int:
+    """バッチ結果から終了コードを決める.
+
+    status="failed"（検索全滅・APIキー未設定など取得できていない）は非ゼロ。
+    検索できた上での "completed"（0件を含む正常な空）は 0。
+    """
+    return 1 if result.get("status") == "failed" else 0
 
 
 def _log_edinet_results(result: Dict[str, Any]) -> None:
@@ -190,6 +203,12 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="Maximum number of documents to process (default: None, process all)",
     )
+    p.add_argument(
+        "--max-workers",
+        type=int,
+        default=None,
+        help="Maximum concurrent EDINET download/parse workers (default: None = setting, e.g. 10 for full re-fetch)",
+    )
     return p.parse_args()
 
 
@@ -224,10 +243,15 @@ def main() -> None:
                 end_date=end_date,
                 progress_interval=args.progress_interval,
                 max_documents=args.max_documents,
+                max_workers=args.max_workers,
             )
 
             # Step 4: 結果ログ出力
             _log_edinet_results(result)
+
+        if exit_code_for_result(result) != 0:
+            logger.error("EDINET batch fetch failed: status=%s", result.get("status"))
+            raise SystemExit(exit_code_for_result(result))
 
         logger.info("EDINET batch fetch completed successfully")
 
