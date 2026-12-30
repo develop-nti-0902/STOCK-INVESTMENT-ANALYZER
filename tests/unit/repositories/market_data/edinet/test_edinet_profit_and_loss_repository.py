@@ -126,22 +126,22 @@ async def test_find_by_edinet_document_id(repository, mock_session):
 @pytest.mark.asyncio
 async def test_upsert_success(repository, mock_session):
     """`upsert` の成功ケースを検証します."""
-    # Setup mocks for upsert with RETURNING clause
+    # Setup mocks for upsert (PR10: RETURNINGなし)
     mock_session.flush = AsyncMock()
 
-    # Mock the result object that includes first() for RETURNING clause
-    mock_row = MagicMock()
-    mock_row._mapping = {
-        "edinet_document_id": 1,
-        "period_end_date": date(2025, 3, 31),
-        "operating_income": 1500.0,
-        "eps": 120.5,
-    }
-
-    mock_result = MagicMock()
-    mock_result.first.return_value = mock_row
-
-    mock_session.execute = AsyncMock(return_value=mock_result)
+    # PR10: RETURNING を使わず execute->flush->再取得する
+    expected = make_model(
+        edinet_document_id=1,
+        period_end_date=date(2025, 3, 31),
+        operating_income=1500.0,
+        eps=120.5,
+    )
+    mock_session.execute = AsyncMock(return_value=MagicMock())
+    # 1回目=upsert, 2回目=再取得
+    _first = MagicMock()
+    _second = MagicMock()
+    _second.scalar_one_or_none.return_value = expected
+    mock_session.execute.side_effect = [_first, _second]
 
     data = {
         "edinet_document_id": 1,
@@ -155,7 +155,7 @@ async def test_upsert_success(repository, mock_session):
     assert result is not None
     assert result.edinet_document_id == 1
     assert result.operating_income == 1500.0
-    mock_session.execute.assert_called_once()
+    assert mock_session.execute.await_count == 2
     mock_session.flush.assert_called_once()
 
 
@@ -213,33 +213,28 @@ async def test_count_by_sec_code(repository, mock_session):
 @pytest.mark.asyncio
 async def test_save_batch_upsert_success(repository, mock_session):
     """`save_batch_upsert` の成功ケースを検証します."""
-    # Setup mocks for save_batch with RETURNING clause
+    # Setup mocks for save_batch (PR10: RETURNINGなし)
     mock_session.flush = AsyncMock()
 
-    # Mock the result object that includes fetchall() for RETURNING clause
-    mock_rows = [
-        MagicMock(
-            _mapping={
-                "edinet_document_id": 1,
-                "period_end_date": date(2025, 3, 31),
-                "operating_income": 1500.0,
-                "eps": 120.5,
-            }
+    # PR10: RETURNING を使わず execute->flush->再取得する
+    expected = [
+        make_model(
+            edinet_document_id=1,
+            period_end_date=date(2025, 3, 31),
+            operating_income=1500.0,
+            eps=120.5,
         ),
-        MagicMock(
-            _mapping={
-                "edinet_document_id": 2,
-                "period_end_date": date(2025, 2, 28),
-                "operating_income": 1400.0,
-                "eps": 110.5,
-            }
+        make_model(
+            edinet_document_id=2,
+            period_end_date=date(2025, 2, 28),
+            operating_income=1400.0,
+            eps=110.5,
         ),
     ]
-
-    mock_result = MagicMock()
-    mock_result.fetchall.return_value = mock_rows
-
-    mock_session.execute = AsyncMock(return_value=mock_result)
+    _first = MagicMock()
+    _second = MagicMock()
+    _second.scalars.return_value.all.return_value = expected
+    mock_session.execute = AsyncMock(side_effect=[_first, _second])
 
     data_list = [
         {
@@ -263,7 +258,8 @@ async def test_save_batch_upsert_success(repository, mock_session):
     assert result[1].operating_income == 1400.0
     assert result[0].edinet_document_id == 1
     assert result[1].edinet_document_id == 2
-    mock_session.execute.assert_called_once()
+    # PR10: upsert の execute と再取得の execute で2回
+    assert mock_session.execute.await_count == 2
     mock_session.flush.assert_called_once()
 
 
@@ -279,3 +275,76 @@ async def test_save_batch_upsert_none_raises_error(repository):
     """`save_batch_upsert` で None の場合にエラーが発生することを検証します."""
     with pytest.raises(ValueError, match="data_list is required for save_batch_upsert"):
         await repository.save_batch(None)
+
+
+@pytest.mark.asyncio
+async def test_find_by_period_multiple_rows_returns_deterministic_one():
+    """同一銘柄×同一期間に年次と半期の2行があっても落ちず、年次・連結を優先して1件返す.
+
+    実例: シーラホールディングス（8887）。scalar_one_or_none() のままだと
+    MultipleResultsFound で銘柄単位スキップされる（DB 全体で51組）。
+    SQLite のインメモリ DB で実際にクエリを実行して検証する。
+    """
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.models.core.base import Base
+    from app.models.market_data.edinet import EdinetDocument, EdinetProfitAndLoss
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            Base.metadata.create_all,
+            tables=[EdinetDocument.__table__, EdinetProfitAndLoss.__table__],
+        )
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    period = date(2024, 3, 31)
+
+    async with session_factory() as session:
+        # 半期（提出日は新しい）を先に、年次（提出日は古い）を後に作る
+        semi_doc = EdinetDocument(
+            doc_id="S100SEMI",
+            sec_code="88870",
+            submission_date=date(2025, 1, 10),
+            report_type="semiannual",
+        )
+        annual_doc = EdinetDocument(
+            doc_id="S100ANNUAL",
+            sec_code="88870",
+            submission_date=date(2024, 5, 1),
+            report_type="annual",
+        )
+        session.add_all([semi_doc, annual_doc])
+        await session.flush()
+        session.add_all(
+            [
+                EdinetProfitAndLoss(
+                    edinet_document_id=semi_doc.id,
+                    period_end_date=period,
+                    eps=10.0,
+                    is_consolidated=True,
+                ),
+                EdinetProfitAndLoss(
+                    edinet_document_id=annual_doc.id,
+                    period_end_date=period,
+                    eps=20.0,
+                    is_consolidated=True,
+                ),
+            ]
+        )
+        await session.commit()
+
+        repo = EdinetProfitAndLossRepository(session)
+        result = await repo.find_by_period("88870", period)
+
+        assert result is not None
+        assert result.edinet_document_id == annual_doc.id
+        assert result.eps == 20.0
+        # 呼び出しを繰り返しても同じ行が返る（決定的）
+        again = await repo.find_by_period("88870", period)
+        assert again is not None
+        assert again.id == result.id
+
+        # 該当なしは None
+        assert await repo.find_by_period("88870", date(2020, 3, 31)) is None
+
+    await engine.dispose()
